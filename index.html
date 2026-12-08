@@ -13,6 +13,8 @@
       --border: #dfe5ee;
       --primary: #1d6ef2;
       --primary-hover: #1558c7;
+      --ml-btn: #00a650;
+      --ml-btn-hover: #008a42;
       --accent-bg: #ffe81f;
       --accent-text: #1b2232;
       --danger-bg: #ffe9e9;
@@ -95,6 +97,13 @@
       color: var(--muted);
     }
 
+    .status-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
     .status-pills {
       display: flex;
       flex-wrap: wrap;
@@ -113,6 +122,25 @@
     .pill.ok {
       background: var(--success-bg);
       color: var(--success-text);
+    }
+
+    .btn-ml {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--ml-btn);
+      color: #ffffff;
+      text-decoration: none;
+      padding: 7px 14px;
+      border-radius: 9px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      border: none;
+      cursor: pointer;
+    }
+
+    .btn-ml:hover {
+      background: var(--ml-btn-hover);
     }
 
     .stats {
@@ -365,10 +393,15 @@
     </header>
 
     <section class="status-strip">
-      <span id="conexionTexto">Verificando estado de integración...</span>
-      <div class="status-pills">
-        <span id="pillMl" class="pill">ML: Pendiente</span>
-        <span id="pillDb" class="pill">Base de datos: Pendiente</span>
+      <span id="texto-estado-integracion">Verificando estado de integración...</span>
+      <div class="status-actions">
+        <div class="status-pills">
+          <span id="pillMl" class="pill">ML: Pendiente</span>
+          <span id="estado-db" class="pill">Base de datos: Pendiente</span>
+        </div>
+        <a id="btnConectarMl" class="btn-ml" href="/api/ml/auth">
+          🔗 Conectar Mercado Libre
+        </a>
       </div>
     </section>
 
@@ -446,225 +479,58 @@
         lista.filter((e) => e.estado === 'ready_to_ship').length;
     }
 
-    async function cargarEstadoConexion() {
+    async function cargarEstadoIntegracion() {
+      const modoBadge = document.getElementById('modoBadge');
+      const pillMl = document.getElementById('pillMl');
+      const badgeDb = document.getElementById('estado-db');
+      const textoEstado = document.getElementById('texto-estado-integracion');
+      const btnConectarMl = document.getElementById('btnConectarMl');
+
       try {
-        const res = await fetch('/api/estado-conexion');
-        const data = await res.json();
+        const resp = await fetch('/api/estado');
+        const data = await resp.json();
 
-        const modoBadge = document.getElementById('modoBadge');
-        const pillMl = document.getElementById('pillMl');
-        const pillDb = document.getElementById('pillDb');
-        const conexionTexto = document.getElementById('conexionTexto');
+        const mlVinculada = data.mercado_libre === 'vinculada';
+        const dbConectada = data.base_datos === 'conectada';
 
-        if (data.modo === 'produccion') {
+        if (data.modo === 'produccion' || mlVinculada) {
           modoBadge.textContent = 'Conectado a ML + DB';
           modoBadge.classList.add('prod');
-          conexionTexto.textContent = 'Integración activa con Mercado Libre y base de datos.';
         } else {
           modoBadge.textContent = 'Modo Prueba Local';
           modoBadge.classList.remove('prod');
-          conexionTexto.textContent =
-            'Trabajando con datos de prueba. Lista para vincular cuenta de Mercado Libre y base de datos.';
         }
 
-        pillMl.textContent = data.mercado_libre_configurado
-          ? 'ML: Configurado'
-          : 'ML: Pendiente de vincular';
-        pillMl.className = data.mercado_libre_configurado ? 'pill ok' : 'pill';
+        if (pillMl) {
+          pillMl.textContent = mlVinculada
+            ? `ML: Vinculada${data.ml_user_id ? ` (${data.ml_user_id})` : ''}`
+            : 'ML: Pendiente';
+          pillMl.className = mlVinculada ? 'pill ok' : 'pill';
+        }
 
-        pillDb.textContent = data.base_datos_configurada
-          ? 'Base de datos: Conectada'
-          : 'Base de datos: Pendiente';
-        pillDb.className = data.base_datos_configurada ? 'pill ok' : 'pill';
+        if (btnConectarMl) {
+          btnConectarMl.textContent = mlVinculada
+            ? '🔄 Reconectar Mercado Libre'
+            : '🔗 Conectar Mercado Libre';
+        }
+
+        if (badgeDb) {
+          badgeDb.textContent = dbConectada
+            ? 'Base de datos: Conectada'
+            : 'Base de datos: Pendiente';
+          badgeDb.className = dbConectada ? 'pill ok' : 'pill';
+        }
+
+        if (textoEstado) {
+          textoEstado.textContent = 'Estado de integración verificado';
+        }
       } catch (_) {
-        // Sin bloqueo si falla el estado auxiliar
+        if (badgeDb) {
+          badgeDb.textContent = 'Base de datos: Error';
+        }
       }
     }
 
     function renderEnvios(envios) {
       if (!envios.length) {
         listaEl.innerHTML =
-          '<div class="empty">No hay envíos que coincidan con el filtro o búsqueda actual.</div>';
-        return;
-      }
-
-      listaEl.innerHTML = envios
-        .map((envio) => {
-          const fechaValor = envio.fecha_reprogramada || '';
-          const franjaValor = envio.franja_horaria || '12:00 a 16:00 hs';
-
-          return `
-            <article class="card ${envio.estado}">
-              <div class="card-top">
-                <div>
-                  <div class="shipment-title">
-                    Envío #${envio.shipment_id} — Comprador: <strong>${envio.comprador}</strong>
-                  </div>
-                  <div class="meta">📍 ${envio.direccion}</div>
-                  ${
-                    envio.motivo
-                      ? `<div class="reason">Motivo: ${envio.motivo}</div>`
-                      : ''
-                  }
-                  ${
-                    envio.fecha_reprogramada
-                      ? `<div class="schedule-info">🗓️ Nueva entrega: ${envio.fecha_reprogramada} (${envio.franja_horaria})</div>`
-                      : ''
-                  }
-                </div>
-                <span class="status-badge ${envio.estado}">
-                  ${etiquetaEstado(envio.estado)}
-                </span>
-              </div>
-
-              <div class="controls">
-                <input
-                  type="date"
-                  id="fecha-${envio.shipment_id}"
-                  value="${fechaValor}"
-                />
-                <select id="franja-${envio.shipment_id}">
-                  <option value="09:00 a 12:00 hs" ${franjaValor === '09:00 a 12:00 hs' ? 'selected' : ''}>09:00 a 12:00 hs</option>
-                  <option value="12:00 a 16:00 hs" ${franjaValor === '12:00 a 16:00 hs' ? 'selected' : ''}>12:00 a 16:00 hs</option>
-                  <option value="16:00 a 20:00 hs" ${franjaValor === '16:00 a 20:00 hs' ? 'selected' : ''}>16:00 a 20:00 hs</option>
-                </select>
-                <button
-                  class="btn-primary"
-                  type="button"
-                  onclick="reprogramarEnvio('${envio.shipment_id}', this)"
-                >
-                  Reprogramar y Avisar
-                </button>
-              </div>
-            </article>
-          `;
-        })
-        .join('');
-    }
-
-    async function cargarEnvios() {
-      try {
-        const params = new URLSearchParams({
-          estado: filtroActual,
-          q: buscadorEl.value.trim()
-        });
-
-        const [resFiltrados, resTodos] = await Promise.all([
-          fetch(`/api/envios?${params.toString()}`),
-          fetch('/api/envios')
-        ]);
-
-        const dataFiltrados = await resFiltrados.json();
-        const dataTodos = await resTodos.json();
-
-        todosLosEnvios = dataTodos.envios || [];
-        actualizarEstadisticas(todosLosEnvios);
-        renderEnvios(dataFiltrados.envios || []);
-      } catch (err) {
-        listaEl.innerHTML =
-          '<div class="empty">Error al cargar los envíos desde el servidor.</div>';
-      }
-    }
-
-    async function reprogramarEnvio(shipmentId, btnEl) {
-      ocultarAlerta();
-      const fechaInput = document.getElementById(`fecha-${shipmentId}`);
-      const franjaSelect = document.getElementById(`franja-${shipmentId}`);
-
-      const fechaReprogramada = fechaInput ? fechaInput.value : '';
-      const franjaHoraria = franjaSelect ? franjaSelect.value : '12:00 a 16:00 hs';
-
-      if (!fechaReprogramada) {
-        mostrarAlerta('Elegí primero una fecha para reprogramar el envío.', 'error');
-        return;
-      }
-
-      btnEl.disabled = true;
-      btnEl.textContent = 'Guardando...';
-
-      try {
-        const res = await fetch(`/api/envios/${shipmentId}/reprogramar`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fecha_reprogramada: fechaReprogramada,
-            franja_horaria: franjaHoraria
-          })
-        });
-
-        const data = await res.json();
-
-        if (!res.ok || !data.ok) {
-          mostrarAlerta(data.error || 'No se pudo reprogramar el envío.', 'error');
-          return;
-        }
-
-        mostrarAlerta(data.mensaje, 'success');
-        await cargarEnvios();
-      } catch (_) {
-        mostrarAlerta('Error de conexión al intentar reprogramar.', 'error');
-      } finally {
-        btnEl.disabled = false;
-        btnEl.textContent = 'Reprogramar y Avisar';
-      }
-    }
-
-    document.querySelectorAll('.filter-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.filter-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        filtroActual = btn.dataset.estado;
-        cargarEnvios();
-      });
-    });
-
-    buscadorEl.addEventListener('input', () => {
-      cargarEnvios();
-    });
-
-    document.getElementById('btnReset').addEventListener('click', async () => {
-      ocultarAlerta();
-      await fetch('/api/envios/reset-prueba', { method: 'POST' });
-      mostrarAlerta('Se restauraron los envíos de prueba iniciales.', 'success');
-      await cargarEnvios();
-    });
-
-    cargarEstadoConexion();
-    cargarEnvios();
-  </script>
-</body>
-</html>
-
-<script>
-async function actualizarEstadoIntegracion() {
-  const badges = Array.from(document.querySelectorAll('span, div, button, p'));
-  const badgeDb =
-    document.getElementById('estado-db') ||
-    badges.find((el) => el.children.length === 0 && /base de datos:/i.test(el.textContent));
-
-  const textoEstado =
-    document.getElementById('texto-estado-integracion') ||
-    badges.find((el) => el.children.length === 0 && /verificando estado de integraci/i.test(el.textContent));
-
-  try {
-    const resp = await fetch('/api/estado');
-    const data = await resp.json();
-
-    if (badgeDb) {
-      badgeDb.textContent = data.ok ? 'Base de datos: Conectada' : 'Base de datos: Error';
-    }
-    if (textoEstado && data.ok) {
-      textoEstado.textContent = 'Estado de integración verificado';
-    }
-  } catch (e) {
-    if (badgeDb) {
-      badgeDb.textContent = 'Base de datos: Error';
-    }
-  }
-}
-
-document.addEventListener('DOMContentLoaded', actualizarEstadoIntegracion);
-</script>
-
-
-
