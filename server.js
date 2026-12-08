@@ -23,44 +23,6 @@ const LIMITE_REPROGRAMACIONES = Math.max(
 app.use(express.json());
 app.use(express.static(__dirname));
 
-const DATOS_PRUEBA_INICIALES = [
-  {
-    shipment_id: '4500192831',
-    order_id: '2000089123456789',
-    comprador: 'lucas_gomez92',
-    direccion: 'Defensa 850, San Telmo, CABA',
-    estado: 'not_delivered',
-    motivo: 'Comprador ausente',
-    fecha_reprogramada: null,
-    franja_horaria: null,
-    aviso_enviado: false
-  },
-  {
-    shipment_id: '4500192832',
-    order_id: '2000089123456790',
-    comprador: 'camila_fernandez',
-    direccion: 'Av. Caseros 420, San Telmo, CABA',
-    estado: 'not_delivered',
-    motivo: 'Domicilio cerrado',
-    fecha_reprogramada: null,
-    franja_horaria: null,
-    aviso_enviado: false
-  },
-  {
-    shipment_id: '4500192833',
-    order_id: '2000089123456791',
-    comprador: 'martin_rodriguez',
-    direccion: 'Bolívar 1120, San Telmo, CABA',
-    estado: 'ready_to_ship',
-    motivo: null,
-    fecha_reprogramada: null,
-    franja_horaria: null,
-    aviso_enviado: false
-  }
-];
-
-let enviosMemoria = JSON.parse(JSON.stringify(DATOS_PRUEBA_INICIALES));
-
 function esFechaValida(fechaStr) {
   if (typeof fechaStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fechaStr)) {
     return false;
@@ -112,19 +74,232 @@ async function supabaseFetch(endpoint, options = {}) {
   return data;
 }
 
-async function obtenerEnviosDB() {
+async function obtenerCuentaMLCompleta() {
   if (!TIENE_SUPABASE) {
-    return { envios: enviosMemoria, fuente: 'memoria' };
+    return null;
   }
-
   const filas = await supabaseFetch(
-    'envios_flex?select=*&order=shipment_id.asc',
+    'ml_cuentas?id=eq.proveedor_principal&select=id,ml_user_id,access_token,refresh_token,expires_at&limit=1',
     { method: 'GET' }
   );
+  return Array.isArray(filas) && filas[0] ? filas[0] : null;
+}
+
+async function refrescarTokenMLSiHaceFalta(cuenta) {
+  if (!cuenta) return null;
+
+  const expiraMs = cuenta.expires_at ? Date.parse(cuenta.expires_at) : null;
+  const estaPorVencer =
+    typeof expiraMs === 'number' && !Number.isNaN(expiraMs)
+      ? expiraMs - Date.now() < 5 * 60 * 1000
+      : false;
+
+  if (cuenta.access_token && !estaPorVencer) {
+    return cuenta;
+  }
+
+  if (!cuenta.refresh_token || !ML_CLIENT_ID || !ML_CLIENT_SECRET) {
+    return cuenta;
+  }
+
+  const bodyParams = new URLSearchParams({
+    grant_type: 'refresh_token',
+    client_id: ML_CLIENT_ID,
+    client_secret: ML_CLIENT_SECRET,
+    refresh_token: cuenta.refresh_token
+  });
+
+  const resp = await fetch('https://api.mercadolibre.com/oauth/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json'
+    },
+    body: bodyParams.toString()
+  });
+
+  const data = await resp.json();
+  if (!resp.ok || !data.access_token) {
+    return cuenta;
+  }
+
+  const nuevaCuenta = {
+    ...cuenta,
+    ml_user_id: data.user_id ? String(data.user_id) : cuenta.ml_user_id,
+    access_token: data.access_token,
+    refresh_token: data.refresh_token || cuenta.refresh_token,
+    expires_at: data.expires_in
+      ? new Date(Date.now() + Number(data.expires_in) * 1000).toISOString()
+      : cuenta.expires_at
+  };
+
+  if (TIENE_SUPABASE) {
+    await supabaseFetch('ml_cuentas?on_conflict=id', {
+      method: 'POST',
+      headers: {
+        Prefer: 'resolution=merge-duplicates,return=representation'
+      },
+      body: JSON.stringify([
+        {
+          id: 'proveedor_principal',
+          ml_user_id: nuevaCuenta.ml_user_id,
+          access_token: nuevaCuenta.access_token,
+          refresh_token: nuevaCuenta.refresh_token,
+          expires_at: nuevaCuenta.expires_at,
+          actualizado_en: new Date().toISOString()
+        }
+      ])
+    });
+  }
+
+  return nuevaCuenta;
+}
+
+async function obtenerEnviosRealesML(cuenta) {
+  if (!cuenta || !cuenta.access_token || !cuenta.ml_user_id) {
+    return [];
+  }
+
+  const headers = {
+    Authorization: `Bearer ${cuenta.access_token}`,
+    Accept: 'application/json'
+  };
+
+  const ordersUrl = `https://api.mercadolibre.com/orders/search?seller=${encodeURIComponent(
+    cuenta.ml_user_id
+  )}&sort=date_desc&limit=20`;
+
+  const ordersResp = await fetch(ordersUrl, { headers });
+  if (!ordersResp.ok) {
+    throw new Error(`Mercado Libre orders HTTP ${ordersResp.status}`);
+  }
+
+  const ordersData = await ordersResp.json();
+  const orders = Array.isArray(ordersData.results) ? ordersData.results : [];
+
+  const shipmentIds = [
+    ...new Set(
+      orders
+        .map((o) => o && o.shipping && o.shipping.id)
+        .filter(Boolean)
+        .map(String)
+    )
+  ];
+
+  const enviosNormalizados = [];
+
+  for (const shipmentId of shipmentIds) {
+    const shipResp = await fetch(
+      `https://api.mercadolibre.com/shipments/${encodeURIComponent(shipmentId)}`,
+      { headers }
+    );
+    if (!shipResp.ok) continue;
+
+    const ship = await shipResp.json();
+    const logisticType = ship.logistic_type || '';
+    const status = ship.status || '';
+    const substatus = ship.substatus || '';
+
+    const esFlex = logisticType === 'self_service';
+    const requiereAtencion =
+      status === 'not_delivered' ||
+      substatus === 'not_delivered' ||
+      status === 'ready_to_ship';
+
+    if (!esFlex && !requiereAtencion) {
+      continue;
+    }
+
+    const estadoPanel =
+      status === 'not_delivered' || substatus === 'not_delivered'
+        ? 'not_delivered'
+        : 'ready_to_ship';
+
+    const receiver = ship.receiver_address || {};
+    const direccionFormateada =
+      receiver.address_line ||
+      [receiver.street_name, receiver.street_number, receiver.city && receiver.city.name]
+        .filter(Boolean)
+        .join(', ') ||
+      'Dirección informada en Mercado Libre';
+
+    const compradorNombre =
+      (receiver.receiver_name) ||
+      (ship.receiver_id ? `Comprador #${ship.receiver_id}` : 'Comprador ML');
+
+    enviosNormalizados.push({
+      shipment_id: String(ship.id),
+      order_id: orders.find((o) => String(o && o.shipping && o.shipping.id) === String(ship.id))
+        ?.id
+        ? String(
+            orders.find((o) => String(o && o.shipping && o.shipping.id) === String(ship.id))
+              .id
+          )
+        : null,
+      comprador: compradorNombre,
+      direccion: direccionFormateada,
+      estado: estadoPanel,
+      motivo: substatus || (estadoPanel === 'not_delivered' ? 'No entregado' : null),
+      fecha_reprogramada: null,
+      franja_horaria: null,
+      aviso_enviado: false
+    });
+  }
+
+  return enviosNormalizados;
+}
+
+async function obtenerReprogramacionesGuardadas() {
+  if (!TIENE_SUPABASE) return [];
+  try {
+    const filas = await supabaseFetch(
+      'envios_flex?select=shipment_id,estado,fecha_reprogramada,franja_horaria,aviso_enviado,actualizado_en',
+      { method: 'GET' }
+    );
+    return Array.isArray(filas) ? filas : [];
+  } catch {
+    return [];
+  }
+}
+
+async function obtenerEnviosReales() {
+  const cuentaRaw = await obtenerCuentaMLCompleta().catch(() => null);
+  if (!cuentaRaw || !cuentaRaw.access_token) {
+    return {
+      envios: [],
+      fuente: 'sin_cuenta_ml',
+      ml_vinculada: false,
+      ml_user_id: cuentaRaw ? cuentaRaw.ml_user_id : null
+    };
+  }
+
+  const cuenta = await refrescarTokenMLSiHaceFalta(cuentaRaw);
+  const [enviosMl, guardadosDb] = await Promise.all([
+    obtenerEnviosRealesML(cuenta),
+    obtenerReprogramacionesGuardadas()
+  ]);
+
+  const mapaGuardados = new Map(
+    guardadosDb.map((g) => [String(g.shipment_id), g])
+  );
+
+  const combinados = enviosMl.map((envio) => {
+    const guardado = mapaGuardados.get(String(envio.shipment_id));
+    if (!guardado) return envio;
+    return {
+      ...envio,
+      estado: guardado.estado || envio.estado,
+      fecha_reprogramada: guardado.fecha_reprogramada || null,
+      franja_horaria: guardado.franja_horaria || null,
+      aviso_enviado: Boolean(guardado.aviso_enviado)
+    };
+  });
 
   return {
-    envios: Array.isArray(filas) ? filas : [],
-    fuente: 'supabase'
+    envios: combinados,
+    fuente: 'mercado_libre_real',
+    ml_vinculada: true,
+    ml_user_id: cuenta.ml_user_id
   };
 }
 
@@ -148,7 +323,7 @@ async function verificarConexionSupabase() {
     return { conectada: false, detalle: 'Faltan variables de entorno' };
   }
   try {
-    await supabaseFetch('envios_flex?select=shipment_id&limit=1', {
+    await supabaseFetch('ml_cuentas?select=id&limit=1', {
       method: 'GET'
     });
     return { conectada: true, detalle: 'Conectada a PostgreSQL (Supabase)' };
@@ -157,42 +332,25 @@ async function verificarConexionSupabase() {
   }
 }
 
-async function verificarCuentaML() {
-  if (!TIENE_SUPABASE) {
-    return { vinculada: false, ml_user_id: null };
-  }
-  try {
-    const filas = await supabaseFetch(
-      'ml_cuentas?id=eq.proveedor_principal&select=ml_user_id,access_token,expires_at&limit=1',
-      { method: 'GET' }
-    );
-    const cuenta = Array.isArray(filas) && filas[0] ? filas[0] : null;
-    const vinculada = Boolean(cuenta && cuenta.access_token);
-    return {
-      vinculada,
-      ml_user_id: cuenta ? cuenta.ml_user_id : null
-    };
-  } catch {
-    return { vinculada: false, ml_user_id: null };
-  }
-}
-
 app.get('/api/estado', async (_req, res) => {
-  const [db, ml, enviosData] = await Promise.all([
+  const [db, realData] = await Promise.all([
     verificarConexionSupabase(),
-    verificarCuentaML(),
-    obtenerEnviosDB().catch(() => ({ envios: enviosMemoria }))
+    obtenerEnviosReales().catch(() => ({
+      envios: [],
+      ml_vinculada: false,
+      ml_user_id: null
+    }))
   ]);
 
-  const cupo = calcularCupo(enviosData.envios);
+  const cupo = calcularCupo(realData.envios);
 
   res.json({
     ok: true,
-    modo: ml.vinculada ? 'produccion' : 'prueba',
+    modo: realData.ml_vinculada ? 'produccion' : 'sin_vincular',
     base_datos: db.conectada ? 'conectada' : 'pendiente',
     base_datos_detalle: db.detalle,
-    mercado_libre: ml.vinculada ? 'vinculada' : 'pendiente',
-    ml_user_id: ml.ml_user_id,
+    mercado_libre: realData.ml_vinculada ? 'vinculada' : 'pendiente',
+    ml_user_id: realData.ml_user_id,
     cupo
   });
 });
@@ -309,21 +467,21 @@ app.post('/api/ml/webhooks', (req, res) => {
 
 app.get('/api/envios', async (_req, res) => {
   try {
-    const resultado = await obtenerEnviosDB();
+    const resultado = await obtenerEnviosReales();
     const cupo = calcularCupo(resultado.envios);
     res.json({
       ok: true,
       fuente: resultado.fuente,
+      ml_vinculada: resultado.ml_vinculada,
       envios: resultado.envios,
       cupo
     });
   } catch (err) {
-    const cupo = calcularCupo(enviosMemoria);
     res.status(500).json({
       ok: false,
-      error: `No se pudieron cargar los envíos: ${err.message}`,
-      envios: enviosMemoria,
-      cupo
+      error: `No se pudieron cargar los envíos reales de Mercado Libre: ${err.message}`,
+      envios: [],
+      cupo: calcularCupo([])
     });
   }
 });
@@ -347,154 +505,91 @@ async function manejarReprogramacion(req, res) {
       .json({ ok: false, error: 'Seleccioná una fecha válida.' });
   }
 
-  const ahoraIso = new Date().toISOString();
+  try {
+    const actuales = await obtenerEnviosReales();
+    const envioObjetivo = actuales.envios.find(
+      (e) => String(e.shipment_id) === shipmentId
+    );
 
-  if (TIENE_SUPABASE) {
-    try {
-      const actuales = await obtenerEnviosDB();
-      const envioObjetivo = actuales.envios.find(
-        (e) => String(e.shipment_id) === shipmentId
-      );
+    if (!envioObjetivo) {
+      return res
+        .status(404)
+        .json({ ok: false, error: 'Envío no encontrado en la cuenta de Mercado Libre.' });
+    }
 
-      if (!envioObjetivo) {
-        return res
-          .status(404)
-          .json({ ok: false, error: 'Envío no encontrado en la base de datos.' });
-      }
+    const cupoActual = calcularCupo(actuales.envios);
+    const yaEstabaReprogramado = envioObjetivo.estado === 'rescheduled';
 
-      const cupoActual = calcularCupo(actuales.envios);
-      const yaEstabaReprogramado = envioObjetivo.estado === 'rescheduled';
-
-      if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
-        return res.status(403).json({
-          ok: false,
-          codigo: 'LIMITE_ALCANZADO',
-          error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
-          cupo: cupoActual
-        });
-      }
-
-      const actualizados = await supabaseFetch(
-        `envios_flex?shipment_id=eq.${encodeURIComponent(shipmentId)}`,
-        {
-          method: 'PATCH',
-          headers: {
-            Prefer: 'return=representation'
-          },
-          body: JSON.stringify({
-            estado: 'rescheduled',
-            fecha_reprogramada: fechaReprogramada,
-            franja_horaria: franjaHoraria,
-            aviso_enviado: true,
-            actualizado_en: ahoraIso
-          })
-        }
-      );
-
-      const envio = actualizados[0];
-      const listaActualizada = actuales.envios.map((e) =>
-        String(e.shipment_id) === shipmentId ? envio : e
-      );
-      const cupoNuevo = calcularCupo(listaActualizada);
-
-      return res.json({
-        ok: true,
-        fuente: 'supabase',
-        mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) (${cupoNuevo.reprogramados}/${cupoNuevo.limite} usados).`,
-        envio,
-        cupo: cupoNuevo
-      });
-    } catch (err) {
-      return res.status(500).json({
+    if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
+      return res.status(403).json({
         ok: false,
-        error: `Error guardando en Supabase: ${err.message}`
+        codigo: 'LIMITE_ALCANZADO',
+        error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
+        cupo: cupoActual
       });
     }
-  }
 
-  const idx = enviosMemoria.findIndex((e) => e.shipment_id === shipmentId);
-  if (idx === -1) {
-    return res.status(404).json({ ok: false, error: 'Envío no encontrado.' });
-  }
+    const ahoraIso = new Date().toISOString();
+    const envioActualizado = {
+      ...envioObjetivo,
+      estado: 'rescheduled',
+      fecha_reprogramada: fechaReprogramada,
+      franja_horaria: franjaHoraria,
+      aviso_enviado: true,
+      actualizado_en: ahoraIso
+    };
 
-  const cupoActual = calcularCupo(enviosMemoria);
-  const yaEstabaReprogramado = enviosMemoria[idx].estado === 'rescheduled';
+    if (TIENE_SUPABASE) {
+      await supabaseFetch('envios_flex?on_conflict=shipment_id', {
+        method: 'POST',
+        headers: {
+          Prefer: 'resolution=merge-duplicates,return=representation'
+        },
+        body: JSON.stringify([envioActualizado])
+      });
+    }
 
-  if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
-    return res.status(403).json({
+    const listaActualizada = actuales.envios.map((e) =>
+      String(e.shipment_id) === shipmentId ? envioActualizado : e
+    );
+    const cupoNuevo = calcularCupo(listaActualizada);
+
+    return res.json({
+      ok: true,
+      fuente: actuales.fuente,
+      mensaje: `Envío #${envioActualizado.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) (${cupoNuevo.reprogramados}/${cupoNuevo.limite} usados).`,
+      envio: envioActualizado,
+      cupo: cupoNuevo
+    });
+  } catch (err) {
+    return res.status(500).json({
       ok: false,
-      codigo: 'LIMITE_ALCANZADO',
-      error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
-      cupo: cupoActual
+      error: `Error al reprogramar envío: ${err.message}`
     });
   }
-
-  enviosMemoria[idx] = {
-    ...enviosMemoria[idx],
-    estado: 'rescheduled',
-    fecha_reprogramada: fechaReprogramada,
-    franja_horaria: franjaHoraria,
-    aviso_enviado: true,
-    actualizado_en: ahoraIso
-  };
-
-  const envio = enviosMemoria[idx];
-  const cupoNuevo = calcularCupo(enviosMemoria);
-
-  return res.json({
-    ok: true,
-    fuente: 'memoria',
-    mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) (${cupoNuevo.reprogramados}/${cupoNuevo.limite} usados).`,
-    envio,
-    cupo: cupoNuevo
-  });
 }
 
 app.post('/api/reprogramar', manejarReprogramacion);
 app.post('/api/envios/:shipment_id/reprogramar', manejarReprogramacion);
 
 app.post('/api/restaurar', async (_req, res) => {
-  enviosMemoria = JSON.parse(JSON.stringify(DATOS_PRUEBA_INICIALES));
-
-  if (TIENE_SUPABASE) {
-    try {
-      const ahoraIso = new Date().toISOString();
-      const filasReset = DATOS_PRUEBA_INICIALES.map((item) => ({
-        ...item,
-        actualizado_en: ahoraIso
-      }));
-
-      await supabaseFetch('envios_flex?on_conflict=shipment_id', {
-        method: 'POST',
-        headers: {
-          Prefer: 'resolution=merge-duplicates,return=representation'
-        },
-        body: JSON.stringify(filasReset)
-      });
-
-      const resultado = await obtenerEnviosDB();
-      return res.json({
-        ok: true,
-        fuente: 'supabase',
-        mensaje: 'Datos de prueba restaurados en Supabase.',
-        envios: resultado.envios,
-        cupo: calcularCupo(resultado.envios)
-      });
-    } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: `No se pudieron restaurar los datos en Supabase: ${err.message}`
-      });
-    }
+  try {
+    const resultado = await obtenerEnviosReales();
+    return res.json({
+      ok: true,
+      fuente: resultado.fuente,
+      mensaje: resultado.ml_vinculada
+        ? 'Sincronizado con los envíos reales de la cuenta de Mercado Libre.'
+        : 'No hay cuenta de Mercado Libre vinculada ni envíos ficticios cargados.',
+      envios: resultado.envios,
+      cupo: calcularCupo(resultado.envios)
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: `No se pudo sincronizar con Mercado Libre: ${err.message}`
+    });
   }
-
-  return res.json({
-    ok: true,
-    fuente: 'memoria',
-    mensaje: 'Datos de prueba restaurados en memoria.',
-    envios: enviosMemoria,
-    cupo: calcularCupo(enviosMemoria)
-  });
 });
 
 app.use((_req, res) => {
