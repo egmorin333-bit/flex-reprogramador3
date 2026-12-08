@@ -8,6 +8,13 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const TIENE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
 
+const ML_CLIENT_ID = (process.env.ML_CLIENT_ID || '').trim();
+const ML_CLIENT_SECRET = (process.env.ML_CLIENT_SECRET || '').trim();
+const ML_REDIRECT_URI = (
+  process.env.ML_REDIRECT_URI ||
+  'https://flex-reprogramador3.onrender.com/api/ml/callback'
+).trim();
+
 app.use(express.json());
 app.use(express.static(__dirname));
 
@@ -166,6 +173,107 @@ app.get('/api/estado', async (_req, res) => {
   });
 });
 
+app.get('/api/ml/auth', (_req, res) => {
+  if (!ML_CLIENT_ID || !ML_REDIRECT_URI) {
+    return res.status(500).json({
+      ok: false,
+      error: 'Faltan ML_CLIENT_ID o ML_REDIRECT_URI en las variables de entorno.'
+    });
+  }
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: ML_CLIENT_ID,
+    redirect_uri: ML_REDIRECT_URI
+  });
+
+  const authUrl = `https://auth.mercadolibre.com.ar/authorization?${params.toString()}`;
+  return res.redirect(authUrl);
+});
+
+app.get('/api/ml/callback', async (req, res) => {
+  const code = String(req.query.code || '').trim();
+  const errorMl = String(req.query.error || '').trim();
+
+  if (errorMl) {
+    return res.status(400).send(
+      `<h3>Error de autorización en Mercado Libre</h3><p>${errorMl}: ${req.query.error_description || ''}</p>`
+    );
+  }
+
+  if (!code) {
+    return res.status(400).send(
+      '<h3>Falta el código de autorización (code) en la respuesta de Mercado Libre.</h3>'
+    );
+  }
+
+  if (!ML_CLIENT_ID || !ML_CLIENT_SECRET || !ML_REDIRECT_URI) {
+    return res.status(500).send(
+      '<h3>Faltan variables ML_CLIENT_ID, ML_CLIENT_SECRET o ML_REDIRECT_URI en Render.</h3>'
+    );
+  }
+
+  try {
+    const bodyParams = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: ML_CLIENT_ID,
+      client_secret: ML_CLIENT_SECRET,
+      code,
+      redirect_uri: ML_REDIRECT_URI
+    });
+
+    const tokenResp = await fetch('https://api.mercadolibre.com/oauth/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json'
+      },
+      body: bodyParams.toString()
+    });
+
+    const tokenData = await tokenResp.json();
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw new Error(
+        tokenData.message || tokenData.error || `HTTP ${tokenResp.status}`
+      );
+    }
+
+    const expiresAt = tokenData.expires_in
+      ? new Date(Date.now() + Number(tokenData.expires_in) * 1000).toISOString()
+      : null;
+
+    if (TIENE_SUPABASE) {
+      await supabaseFetch('ml_cuentas?on_conflict=id', {
+        method: 'POST',
+        headers: {
+          Prefer: 'resolution=merge-duplicates,return=representation'
+        },
+        body: JSON.stringify([
+          {
+            id: 'proveedor_principal',
+            ml_user_id: tokenData.user_id ? String(tokenData.user_id) : null,
+            access_token: tokenData.access_token,
+            refresh_token: tokenData.refresh_token || null,
+            expires_at: expiresAt,
+            actualizado_en: new Date().toISOString()
+          }
+        ])
+      });
+    }
+
+    return res.redirect('/?ml=conectado');
+  } catch (err) {
+    return res.status(500).send(
+      `<h3>No se pudo completar la vinculación con Mercado Libre</h3><p>${err.message}</p>`
+    );
+  }
+});
+
+app.post('/api/ml/webhooks', (req, res) => {
+  console.log('Webhook Mercado Libre recibido:', req.body);
+  return res.status(200).json({ ok: true });
+});
+
 app.get('/api/envios', async (_req, res) => {
   try {
     const resultado = await obtenerEnviosDB();
@@ -312,48 +420,6 @@ app.post('/api/restaurar', async (_req, res) => {
   });
 });
 
-app.post('/api/restaurar', async (_req, res) => {
-  enviosMemoria = JSON.parse(JSON.stringify(DATOS_PRUEBA_INICIALES));
-
-  if (TIENE_SUPABASE) {
-    try {
-      const ahoraIso = new Date().toISOString();
-      const filasReset = DATOS_PRUEBA_INICIALES.map((item) => ({
-        ...item,
-        actualizado_en: ahoraIso
-      }));
-
-      await supabaseFetch('envios_flex?on_conflict=shipment_id', {
-        method: 'POST',
-        headers: {
-          Prefer: 'resolution=merge-duplicates,return=representation'
-        },
-        body: JSON.stringify(filasReset)
-      });
-
-      const resultado = await obtenerEnviosDB();
-      return res.json({
-        ok: true,
-        fuente: 'supabase',
-        mensaje: 'Datos de prueba restaurados en Supabase.',
-        envios: resultado.envios
-      });
-    } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: `No se pudieron restaurar los datos en Supabase: ${err.message}`
-      });
-    }
-  }
-
-  return res.json({
-    ok: true,
-    fuente: 'memoria',
-    mensaje: 'Datos de prueba restaurados en memoria.',
-    envios: enviosMemoria
-  });
-});
-
 app.use((_req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
@@ -364,31 +430,4 @@ app.listen(PORT, () => {
       TIENE_SUPABASE ? 'CONFIGURADO' : 'NO CONFIGURADO'
     }`
   );
-});
-
-app.get('/api/estado', async (req, res) => {
-  try {
-    const { error } = await supabase
-      .from('envios_flex')
-      .select('id', { count: 'exact', head: true });
-
-    if (error) {
-      return res.status(500).json({
-        ok: false,
-        db: 'Error',
-        detalle: error.message
-      });
-    }
-
-    return res.json({
-      ok: true,
-      db: 'Conectada'
-    });
-  } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      db: 'Error',
-      detalle: err.message
-    });
-  }
 });
