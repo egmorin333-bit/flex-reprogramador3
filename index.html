@@ -448,7 +448,7 @@
   <div class="container">
     <header class="header">
       <h1>📦 Panel Reprogramador Envíos Flex</h1>
-      <span id="modoBadge" class="badge-mode">Modo Prueba Local</span>
+      <span id="modoBadge" class="badge-mode">En espera de cuenta</span>
     </header>
 
     <section class="status-strip">
@@ -506,20 +506,21 @@
 
       <div class="search-group">
         <input id="buscador" type="text" placeholder="Buscar envío, comprador o calle..." />
-        <button id="btnReset" class="btn-secondary" type="button">Restaurar prueba</button>
+        <button id="btnReset" class="btn-secondary" type="button">Sincronizar ML</button>
       </div>
     </section>
 
     <div id="alerta" class="alert" role="alert"></div>
 
     <main id="listaEnvios" class="list">
-      <div class="empty">Cargando envíos...</div>
+      <div class="empty">Consultando envíos reales de la cuenta...</div>
     </main>
   </div>
 
   <script>
     let filtroActual = 'todos';
     let todosLosEnvios = [];
+    let mlVinculadaEstado = false;
     let cupoActual = {
       reprogramados: 0,
       limite: 30,
@@ -599,13 +600,14 @@
         const data = await resp.json();
 
         const mlVinculada = data.mercado_libre === 'vinculada';
+        mlVinculadaEstado = mlVinculada;
         const dbConectada = data.base_datos === 'conectada';
 
-        if (data.modo === 'produccion' || mlVinculada) {
+        if (mlVinculada) {
           modoBadge.textContent = 'Conectado a ML + DB';
           modoBadge.classList.add('prod');
         } else {
-          modoBadge.textContent = 'Modo Prueba Local';
+          modoBadge.textContent = 'Sin cuenta ML';
           modoBadge.classList.remove('prod');
         }
 
@@ -630,7 +632,9 @@
         }
 
         if (textoEstado) {
-          textoEstado.textContent = 'Estado de integración verificado';
+          textoEstado.textContent = mlVinculada
+            ? 'Consultando envíos reales desde Mercado Libre.'
+            : 'Vinculá una cuenta de Mercado Libre para ver sus envíos reales.';
         }
 
         if (data.cupo) {
@@ -645,8 +649,9 @@
 
     function renderEnvios(envios) {
       if (!envios.length) {
-        listaEl.innerHTML =
-          '<div class="empty">No hay envíos que coincidan con el filtro o búsqueda actual.</div>';
+        listaEl.innerHTML = mlVinculadaEstado
+          ? '<div class="empty">No hay envíos disponibles para reprogramar en la cuenta vinculada en este momento.</div>'
+          : '<div class="empty">No hay envíos cargados. Conectá una cuenta de Mercado Libre para leer los envíos reales.</div>';
         return;
       }
 
@@ -727,6 +732,9 @@
         const res = await fetch('/api/envios');
         const data = await res.json();
 
+        if (typeof data.ml_vinculada === 'boolean') {
+          mlVinculadaEstado = data.ml_vinculada;
+        }
         todosLosEnvios = Array.isArray(data.envios) ? data.envios : [];
         if (data.cupo) {
           actualizarCupoUI(data.cupo);
@@ -735,7 +743,7 @@
         renderEnvios(aplicarFiltrosLocales(todosLosEnvios));
       } catch (_) {
         listaEl.innerHTML =
-          '<div class="empty">Error al cargar los envíos desde el servidor.</div>';
+          '<div class="empty">Error al consultar los envíos en el servidor.</div>';
       }
     }
 
@@ -807,7 +815,7 @@
       if (data.cupo) {
         actualizarCupoUI(data.cupo);
       }
-      mostrarAlerta('Se restauraron los envíos de prueba iniciales.', 'success');
+      mostrarAlerta(data.mensaje || 'Sincronizado con Mercado Libre.', 'success');
       await cargarEnvios();
     });
 
