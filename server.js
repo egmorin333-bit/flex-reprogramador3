@@ -214,6 +214,14 @@ app.get('/api/ml/callback', async (req, res) => {
   }
 
   try {
+    console.log('DEBUG ML OAuth:', {
+      client_id: ML_CLIENT_ID,
+      client_id_len: ML_CLIENT_ID.length,
+      secret_len: ML_CLIENT_SECRET.length,
+      redirect_uri: ML_REDIRECT_URI,
+      code_prefix: code.slice(0, 10)
+    });
+
     const bodyParams = new URLSearchParams({
       grant_type: 'authorization_code',
       client_id: ML_CLIENT_ID,
@@ -232,10 +240,23 @@ app.get('/api/ml/callback', async (req, res) => {
     });
 
     const tokenData = await tokenResp.json();
+    console.log('DEBUG ML Token response:', {
+      status: tokenResp.status,
+      body: tokenData
+    });
+
     if (!tokenResp.ok || !tokenData.access_token) {
-      throw new Error(
-        tokenData.message || tokenData.error || `HTTP ${tokenResp.status}`
-      );
+      const detalleExtra = [
+        tokenData.message || tokenData.error || `HTTP ${tokenResp.status}`,
+        tokenData.cause ? `Cause: ${JSON.stringify(tokenData.cause)}` : '',
+        `client_id=${ML_CLIENT_ID} (len=${ML_CLIENT_ID.length})`,
+        `secret_len=${ML_CLIENT_SECRET.length}`,
+        `redirect_uri=${ML_REDIRECT_URI}`
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      throw new Error(detalleExtra);
     }
 
     const expiresAt = tokenData.expires_in
