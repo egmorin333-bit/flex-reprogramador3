@@ -15,6 +15,11 @@ const ML_REDIRECT_URI = (
   'https://flex-reprogramador3.onrender.com/api/ml/callback'
 ).trim();
 
+const LIMITE_REPROGRAMACIONES = Math.max(
+  1,
+  Number.parseInt(process.env.LIMITE_REPROGRAMACIONES || '30', 10) || 30
+);
+
 app.use(express.json());
 app.use(express.static(__dirname));
 
@@ -123,6 +128,21 @@ async function obtenerEnviosDB() {
   };
 }
 
+function calcularCupo(envios) {
+  const lista = Array.isArray(envios) ? envios : [];
+  const reprogramados = lista.filter((e) => e.estado === 'rescheduled').length;
+  const limite = LIMITE_REPROGRAMACIONES;
+  const restantes = Math.max(0, limite - reprogramados);
+  const limiteAlcanzado = reprogramados >= limite;
+
+  return {
+    reprogramados,
+    limite,
+    restantes,
+    limite_alcanzado: limiteAlcanzado
+  };
+}
+
 async function verificarConexionSupabase() {
   if (!TIENE_SUPABASE) {
     return { conectada: false, detalle: 'Faltan variables de entorno' };
@@ -158,10 +178,13 @@ async function verificarCuentaML() {
 }
 
 app.get('/api/estado', async (_req, res) => {
-  const [db, ml] = await Promise.all([
+  const [db, ml, enviosData] = await Promise.all([
     verificarConexionSupabase(),
-    verificarCuentaML()
+    verificarCuentaML(),
+    obtenerEnviosDB().catch(() => ({ envios: enviosMemoria }))
   ]);
+
+  const cupo = calcularCupo(enviosData.envios);
 
   res.json({
     ok: true,
@@ -169,7 +192,8 @@ app.get('/api/estado', async (_req, res) => {
     base_datos: db.conectada ? 'conectada' : 'pendiente',
     base_datos_detalle: db.detalle,
     mercado_libre: ml.vinculada ? 'vinculada' : 'pendiente',
-    ml_user_id: ml.ml_user_id
+    ml_user_id: ml.ml_user_id,
+    cupo
   });
 });
 
@@ -214,14 +238,6 @@ app.get('/api/ml/callback', async (req, res) => {
   }
 
   try {
-    console.log('DEBUG ML OAuth:', {
-      client_id: ML_CLIENT_ID,
-      client_id_len: ML_CLIENT_ID.length,
-      secret_len: ML_CLIENT_SECRET.length,
-      redirect_uri: ML_REDIRECT_URI,
-      code_prefix: code.slice(0, 10)
-    });
-
     const bodyParams = new URLSearchParams({
       grant_type: 'authorization_code',
       client_id: ML_CLIENT_ID,
@@ -240,10 +256,6 @@ app.get('/api/ml/callback', async (req, res) => {
     });
 
     const tokenData = await tokenResp.json();
-    console.log('DEBUG ML Token response:', {
-      status: tokenResp.status,
-      body: tokenData
-    });
 
     if (!tokenResp.ok || !tokenData.access_token) {
       const detalleExtra = [
@@ -298,16 +310,20 @@ app.post('/api/ml/webhooks', (req, res) => {
 app.get('/api/envios', async (_req, res) => {
   try {
     const resultado = await obtenerEnviosDB();
+    const cupo = calcularCupo(resultado.envios);
     res.json({
       ok: true,
       fuente: resultado.fuente,
-      envios: resultado.envios
+      envios: resultado.envios,
+      cupo
     });
   } catch (err) {
+    const cupo = calcularCupo(enviosMemoria);
     res.status(500).json({
       ok: false,
       error: `No se pudieron cargar los envíos: ${err.message}`,
-      envios: enviosMemoria
+      envios: enviosMemoria,
+      cupo
     });
   }
 });
@@ -335,6 +351,29 @@ async function manejarReprogramacion(req, res) {
 
   if (TIENE_SUPABASE) {
     try {
+      const actuales = await obtenerEnviosDB();
+      const envioObjetivo = actuales.envios.find(
+        (e) => String(e.shipment_id) === shipmentId
+      );
+
+      if (!envioObjetivo) {
+        return res
+          .status(404)
+          .json({ ok: false, error: 'Envío no encontrado en la base de datos.' });
+      }
+
+      const cupoActual = calcularCupo(actuales.envios);
+      const yaEstabaReprogramado = envioObjetivo.estado === 'rescheduled';
+
+      if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
+        return res.status(403).json({
+          ok: false,
+          codigo: 'LIMITE_ALCANZADO',
+          error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
+          cupo: cupoActual
+        });
+      }
+
       const actualizados = await supabaseFetch(
         `envios_flex?shipment_id=eq.${encodeURIComponent(shipmentId)}`,
         {
@@ -352,18 +391,18 @@ async function manejarReprogramacion(req, res) {
         }
       );
 
-      if (!Array.isArray(actualizados) || actualizados.length === 0) {
-        return res
-          .status(404)
-          .json({ ok: false, error: 'Envío no encontrado en la base de datos.' });
-      }
-
       const envio = actualizados[0];
+      const listaActualizada = actuales.envios.map((e) =>
+        String(e.shipment_id) === shipmentId ? envio : e
+      );
+      const cupoNuevo = calcularCupo(listaActualizada);
+
       return res.json({
         ok: true,
         fuente: 'supabase',
-        mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) y aviso preparado para ${envio.comprador}.`,
-        envio
+        mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) (${cupoNuevo.reprogramados}/${cupoNuevo.limite} usados).`,
+        envio,
+        cupo: cupoNuevo
       });
     } catch (err) {
       return res.status(500).json({
@@ -378,6 +417,18 @@ async function manejarReprogramacion(req, res) {
     return res.status(404).json({ ok: false, error: 'Envío no encontrado.' });
   }
 
+  const cupoActual = calcularCupo(enviosMemoria);
+  const yaEstabaReprogramado = enviosMemoria[idx].estado === 'rescheduled';
+
+  if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
+    return res.status(403).json({
+      ok: false,
+      codigo: 'LIMITE_ALCANZADO',
+      error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
+      cupo: cupoActual
+    });
+  }
+
   enviosMemoria[idx] = {
     ...enviosMemoria[idx],
     estado: 'rescheduled',
@@ -388,11 +439,14 @@ async function manejarReprogramacion(req, res) {
   };
 
   const envio = enviosMemoria[idx];
+  const cupoNuevo = calcularCupo(enviosMemoria);
+
   return res.json({
     ok: true,
     fuente: 'memoria',
-    mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) y aviso preparado para ${envio.comprador}.`,
-    envio
+    mensaje: `Envío #${envio.shipment_id} reprogramado para el ${fechaReprogramada} (${franjaHoraria}) (${cupoNuevo.reprogramados}/${cupoNuevo.limite} usados).`,
+    envio,
+    cupo: cupoNuevo
   });
 }
 
@@ -423,7 +477,8 @@ app.post('/api/restaurar', async (_req, res) => {
         ok: true,
         fuente: 'supabase',
         mensaje: 'Datos de prueba restaurados en Supabase.',
-        envios: resultado.envios
+        envios: resultado.envios,
+        cupo: calcularCupo(resultado.envios)
       });
     } catch (err) {
       return res.status(500).json({
@@ -437,7 +492,8 @@ app.post('/api/restaurar', async (_req, res) => {
     ok: true,
     fuente: 'memoria',
     mensaje: 'Datos de prueba restaurados en memoria.',
-    envios: enviosMemoria
+    envios: enviosMemoria,
+    cupo: calcularCupo(enviosMemoria)
   });
 });
 
@@ -447,7 +503,7 @@ app.use((_req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `Servidor Flex Reprogramador activo en puerto ${PORT} | Supabase: ${
+    `Servidor Flex Reprogramador activo en puerto ${PORT} | Límite: ${LIMITE_REPROGRAMACIONES} | Supabase: ${
       TIENE_SUPABASE ? 'CONFIGURADO' : 'NO CONFIGURADO'
     }`
   );
