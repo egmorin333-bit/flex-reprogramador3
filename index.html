@@ -143,6 +143,65 @@
       background: var(--ml-btn-hover);
     }
 
+    .quota-banner {
+      margin-top: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 18px;
+      box-shadow: 0 2px 8px rgba(24, 32, 44, 0.03);
+    }
+
+    .quota-banner.locked {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+    }
+
+    .quota-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+
+    .quota-banner.locked .quota-top {
+      color: var(--danger-text);
+    }
+
+    .quota-sub {
+      margin-top: 6px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .quota-banner.locked .quota-sub {
+      color: var(--danger-text);
+      font-weight: 600;
+    }
+
+    .progress-track {
+      margin-top: 10px;
+      width: 100%;
+      height: 10px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--primary);
+      transition: width 0.25s ease, background-color 0.25s ease;
+    }
+
+    .progress-fill.full {
+      background: var(--danger-border);
+    }
+
     .stats {
       margin-top: 16px;
       display: grid;
@@ -371,7 +430,7 @@
     }
 
     .btn-primary:disabled {
-      opacity: 0.6;
+      opacity: 0.55;
       cursor: not-allowed;
     }
 
@@ -402,6 +461,19 @@
         <a id="btnConectarMl" class="btn-ml" href="/api/ml/auth">
           🔗 Conectar Mercado Libre
         </a>
+      </div>
+    </section>
+
+    <section id="quotaBanner" class="quota-banner">
+      <div class="quota-top">
+        <span id="quotaTexto">Cupo de reprogramaciones: 0 / 30 usados</span>
+        <span id="quotaRestantes">Disponibles: 30</span>
+      </div>
+      <div class="progress-track">
+        <div id="quotaBarra" class="progress-fill"></div>
+      </div>
+      <div id="quotaSub" class="quota-sub">
+        El sistema bloqueará nuevas reprogramaciones automáticamente al alcanzar el límite contratado.
       </div>
     </section>
 
@@ -448,6 +520,12 @@
   <script>
     let filtroActual = 'todos';
     let todosLosEnvios = [];
+    let cupoActual = {
+      reprogramados: 0,
+      limite: 30,
+      restantes: 30,
+      limite_alcanzado: false
+    };
 
     const alertaEl = document.getElementById('alerta');
     const listaEl = document.getElementById('listaEnvios');
@@ -467,6 +545,36 @@
       if (estado === 'not_delivered') return '⚠️ No entregado (Reprogramar)';
       if (estado === 'rescheduled') return '✅ Reprogramado';
       return '🚚 Listo para enviar';
+    }
+
+    function actualizarCupoUI(cupo) {
+      if (!cupo) return;
+      cupoActual = cupo;
+
+      const bannerEl = document.getElementById('quotaBanner');
+      const textoEl = document.getElementById('quotaTexto');
+      const restantesEl = document.getElementById('quotaRestantes');
+      const barraEl = document.getElementById('quotaBarra');
+      const subEl = document.getElementById('quotaSub');
+
+      const porcentaje = Math.min(
+        100,
+        Math.round((cupo.reprogramados / Math.max(1, cupo.limite)) * 100)
+      );
+
+      textoEl.textContent = `Cupo de reprogramaciones: ${cupo.reprogramados} / ${cupo.limite} usados`;
+      restantesEl.textContent = `Disponibles: ${cupo.restantes}`;
+      barraEl.style.width = `${porcentaje}%`;
+
+      if (cupo.limite_alcanzado) {
+        bannerEl.classList.add('locked');
+        barraEl.classList.add('full');
+        subEl.textContent = `Límite alcanzado (${cupo.limite}/${cupo.limite}). No se pueden reprogramar más paquetes hasta ampliar el cupo.`;
+      } else {
+        bannerEl.classList.remove('locked');
+        barraEl.classList.remove('full');
+        subEl.textContent = `Quedan ${cupo.restantes} reprogramaciones disponibles en el cupo de ${cupo.limite}.`;
+      }
     }
 
     function actualizarEstadisticas(lista) {
@@ -524,6 +632,10 @@
         if (textoEstado) {
           textoEstado.textContent = 'Estado de integración verificado';
         }
+
+        if (data.cupo) {
+          actualizarCupoUI(data.cupo);
+        }
       } catch (_) {
         if (badgeDb) {
           badgeDb.textContent = 'Base de datos: Error';
@@ -534,3 +646,179 @@
     function renderEnvios(envios) {
       if (!envios.length) {
         listaEl.innerHTML =
+          '<div class="empty">No hay envíos que coincidan con el filtro o búsqueda actual.</div>';
+        return;
+      }
+
+      listaEl.innerHTML = envios
+        .map((envio) => {
+          const fechaValor = envio.fecha_reprogramada || '';
+          const franjaValor = envio.franja_horaria || '12:00 a 16:00 hs';
+          const bloquearNuevo =
+            cupoActual.limite_alcanzado && envio.estado !== 'rescheduled';
+
+          return `
+            <article class="card ${envio.estado}">
+              <div class="card-top">
+                <div>
+                  <div class="shipment-title">
+                    Envío #${envio.shipment_id} — Comprador: <strong>${envio.comprador}</strong>
+                  </div>
+                  <div class="meta">📍 ${envio.direccion}</div>
+                  ${
+                    envio.motivo
+                      ? `<div class="reason">Motivo: ${envio.motivo}</div>`
+                      : ''
+                  }
+                  ${
+                    envio.fecha_reprogramada
+                      ? `<div class="schedule-info">🗓️ Nueva entrega: ${envio.fecha_reprogramada} (${envio.franja_horaria})</div>`
+                      : ''
+                  }
+                </div>
+                <span class="status-badge ${envio.estado}">
+                  ${etiquetaEstado(envio.estado)}
+                </span>
+              </div>
+
+              <div class="controls">
+                <input
+                  type="date"
+                  id="fecha-${envio.shipment_id}"
+                  value="${fechaValor}"
+                  ${bloquearNuevo ? 'disabled' : ''}
+                />
+                <select id="franja-${envio.shipment_id}" ${bloquearNuevo ? 'disabled' : ''}>
+                  <option value="09:00 a 12:00 hs" ${franjaValor === '09:00 a 12:00 hs' ? 'selected' : ''}>09:00 a 12:00 hs</option>
+                  <option value="12:00 a 16:00 hs" ${franjaValor === '12:00 a 16:00 hs' ? 'selected' : ''}>12:00 a 16:00 hs</option>
+                  <option value="16:00 a 20:00 hs" ${franjaValor === '16:00 a 20:00 hs' ? 'selected' : ''}>16:00 a 20:00 hs</option>
+                </select>
+                <button
+                  class="btn-primary"
+                  type="button"
+                  ${bloquearNuevo ? 'disabled' : ''}
+                  onclick="reprogramarEnvio('${envio.shipment_id}', this)"
+                >
+                  ${bloquearNuevo ? 'Cupo agotado' : 'Reprogramar y Avisar'}
+                </button>
+              </div>
+            </article>
+          `;
+        })
+        .join('');
+    }
+
+    function aplicarFiltrosLocales(lista) {
+      const q = buscadorEl.value.trim().toLowerCase();
+      return lista.filter((envio) => {
+        const coincideEstado =
+          filtroActual === 'todos' || envio.estado === filtroActual;
+        const coincideTexto =
+          !q ||
+          String(envio.shipment_id || '').toLowerCase().includes(q) ||
+          String(envio.comprador || '').toLowerCase().includes(q) ||
+          String(envio.direccion || '').toLowerCase().includes(q);
+        return coincideEstado && coincideTexto;
+      });
+    }
+
+    async function cargarEnvios() {
+      try {
+        const res = await fetch('/api/envios');
+        const data = await res.json();
+
+        todosLosEnvios = Array.isArray(data.envios) ? data.envios : [];
+        if (data.cupo) {
+          actualizarCupoUI(data.cupo);
+        }
+        actualizarEstadisticas(todosLosEnvios);
+        renderEnvios(aplicarFiltrosLocales(todosLosEnvios));
+      } catch (_) {
+        listaEl.innerHTML =
+          '<div class="empty">Error al cargar los envíos desde el servidor.</div>';
+      }
+    }
+
+    async function reprogramarEnvio(shipmentId, btnEl) {
+      ocultarAlerta();
+      const fechaInput = document.getElementById(`fecha-${shipmentId}`);
+      const franjaSelect = document.getElementById(`franja-${shipmentId}`);
+
+      const fechaReprogramada = fechaInput ? fechaInput.value : '';
+      const franjaHoraria = franjaSelect ? franjaSelect.value : '12:00 a 16:00 hs';
+
+      if (!fechaReprogramada) {
+        mostrarAlerta('Elegí primero una fecha para reprogramar el envío.', 'error');
+        return;
+      }
+
+      btnEl.disabled = true;
+      btnEl.textContent = 'Guardando...';
+
+      try {
+        const res = await fetch(`/api/envios/${shipmentId}/reprogramar`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fecha_reprogramada: fechaReprogramada,
+            franja_horaria: franjaHoraria
+          })
+        });
+
+        const data = await res.json();
+
+        if (data.cupo) {
+          actualizarCupoUI(data.cupo);
+        }
+
+        if (!res.ok || !data.ok) {
+          mostrarAlerta(data.error || 'No se pudo reprogramar el envío.', 'error');
+          renderEnvios(aplicarFiltrosLocales(todosLosEnvios));
+          return;
+        }
+
+        mostrarAlerta(data.mensaje, 'success');
+        await cargarEnvios();
+      } catch (_) {
+        mostrarAlerta('Error de conexión al intentar reprogramar.', 'error');
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Reprogramar y Avisar';
+      }
+    }
+
+    document.querySelectorAll('.filter-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        filtroActual = btn.dataset.estado;
+        renderEnvios(aplicarFiltrosLocales(todosLosEnvios));
+      });
+    });
+
+    buscadorEl.addEventListener('input', () => {
+      renderEnvios(aplicarFiltrosLocales(todosLosEnvios));
+    });
+
+    document.getElementById('btnReset').addEventListener('click', async () => {
+      ocultarAlerta();
+      const resp = await fetch('/api/restaurar', { method: 'POST' });
+      const data = await resp.json();
+      if (data.cupo) {
+        actualizarCupoUI(data.cupo);
+      }
+      mostrarAlerta('Se restauraron los envíos de prueba iniciales.', 'success');
+      await cargarEnvios();
+    });
+
+    const paramsUrl = new URLSearchParams(window.location.search);
+    if (paramsUrl.get('ml') === 'conectado') {
+      mostrarAlerta('¡Cuenta de Mercado Libre vinculada correctamente!', 'success');
+      window.history.replaceState({}, document.title, '/');
+    }
+
+    cargarEstadoIntegracion();
+    cargarEnvios();
+  </script>
+</body>
+</html>
