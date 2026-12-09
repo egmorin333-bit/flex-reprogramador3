@@ -15,7 +15,7 @@ const ML_REDIRECT_URI = (
   'https://flex-reprogramador3.onrender.com/api/ml/callback'
 ).trim();
 
-const LIMITE_REPROGRAMACIONES = Math.max(
+const LIMITE_DEFAULT = Math.max(
   1,
   Number.parseInt(process.env.LIMITE_REPROGRAMACIONES || '30', 10) || 30
 );
@@ -74,15 +74,30 @@ async function supabaseFetch(endpoint, options = {}) {
   return data;
 }
 
-async function obtenerCuentaMLCompleta() {
-  if (!TIENE_SUPABASE) {
-    return null;
-  }
+async function listarCuentasML() {
+  if (!TIENE_SUPABASE) return [];
   const filas = await supabaseFetch(
-    'ml_cuentas?id=eq.proveedor_principal&select=id,ml_user_id,access_token,refresh_token,expires_at&limit=1',
+    'ml_cuentas?select=id,ml_user_id,nickname,access_token,refresh_token,expires_at,limite_cupo,reprogramaciones_usadas,actualizado_en&order=actualizado_en.desc',
     { method: 'GET' }
   );
-  return Array.isArray(filas) && filas[0] ? filas[0] : null;
+  return Array.isArray(filas) ? filas.filter((c) => Boolean(c.access_token)) : [];
+}
+
+async function obtenerCuentaActiva(mlUserIdSolicitado) {
+  const cuentas = await listarCuentasML();
+  if (!cuentas.length) {
+    return { cuenta: null, cuentas: [] };
+  }
+
+  const idBuscado = String(mlUserIdSolicitado || '').trim();
+  const cuenta =
+    (idBuscado &&
+      cuentas.find(
+        (c) => String(c.ml_user_id) === idBuscado || String(c.id) === idBuscado
+      )) ||
+    cuentas[0];
+
+  return { cuenta, cuentas };
 }
 
 async function refrescarTokenMLSiHaceFalta(cuenta) {
@@ -141,8 +156,9 @@ async function refrescarTokenMLSiHaceFalta(cuenta) {
       },
       body: JSON.stringify([
         {
-          id: 'proveedor_principal',
+          id: nuevaCuenta.id,
           ml_user_id: nuevaCuenta.ml_user_id,
+          nickname: nuevaCuenta.nickname || null,
           access_token: nuevaCuenta.access_token,
           refresh_token: nuevaCuenta.refresh_token,
           expires_at: nuevaCuenta.expires_at,
@@ -153,6 +169,21 @@ async function refrescarTokenMLSiHaceFalta(cuenta) {
   }
 
   return nuevaCuenta;
+}
+
+async function obtenerPerfilML(accessToken) {
+  try {
+    const resp = await fetch('https://api.mercadolibre.com/users/me', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json'
+      }
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
 }
 
 async function obtenerEnviosRealesML(cuenta) {
@@ -167,7 +198,7 @@ async function obtenerEnviosRealesML(cuenta) {
 
   const ordersUrl = `https://api.mercadolibre.com/orders/search?seller=${encodeURIComponent(
     cuenta.ml_user_id
-  )}&sort=date_desc&limit=20`;
+  )}&sort=date_desc&limit=30`;
 
   const ordersResp = await fetch(ordersUrl, { headers });
   if (!ordersResp.ok) {
@@ -224,18 +255,16 @@ async function obtenerEnviosRealesML(cuenta) {
       'Dirección informada en Mercado Libre';
 
     const compradorNombre =
-      (receiver.receiver_name) ||
+      receiver.receiver_name ||
       (ship.receiver_id ? `Comprador #${ship.receiver_id}` : 'Comprador ML');
+
+    const ordenAsociada = orders.find(
+      (o) => String(o && o.shipping && o.shipping.id) === String(ship.id)
+    );
 
     enviosNormalizados.push({
       shipment_id: String(ship.id),
-      order_id: orders.find((o) => String(o && o.shipping && o.shipping.id) === String(ship.id))
-        ?.id
-        ? String(
-            orders.find((o) => String(o && o.shipping && o.shipping.id) === String(ship.id))
-              .id
-          )
-        : null,
+      order_id: ordenAsociada && ordenAsociada.id ? String(ordenAsociada.id) : null,
       comprador: compradorNombre,
       direccion: direccionFormateada,
       estado: estadoPanel,
@@ -262,14 +291,50 @@ async function obtenerReprogramacionesGuardadas() {
   }
 }
 
-async function obtenerEnviosReales() {
-  const cuentaRaw = await obtenerCuentaMLCompleta().catch(() => null);
+function calcularCupoCuenta(cuenta, envios) {
+  const lista = Array.isArray(envios) ? envios : [];
+  const enLista = lista.filter((e) => e.estado === 'rescheduled').length;
+  const persistidos =
+    cuenta && typeof cuenta.reprogramaciones_usadas === 'number'
+      ? cuenta.reprogramaciones_usadas
+      : 0;
+  const reprogramados = Math.max(enLista, persistidos);
+  const limite =
+    cuenta && typeof cuenta.limite_cupo === 'number' && cuenta.limite_cupo > 0
+      ? cuenta.limite_cupo
+      : LIMITE_DEFAULT;
+  const restantes = Math.max(0, limite - reprogramados);
+
+  return {
+    reprogramados,
+    limite,
+    restantes,
+    limite_alcanzado: reprogramados >= limite
+  };
+}
+
+async function obtenerEnviosReales(mlUserIdSolicitado) {
+  const { cuenta: cuentaRaw, cuentas } = await obtenerCuentaActiva(
+    mlUserIdSolicitado
+  ).catch(() => ({ cuenta: null, cuentas: [] }));
+
+  const cuentasPublicas = cuentas.map((c) => ({
+    id: c.id,
+    ml_user_id: c.ml_user_id,
+    nickname: c.nickname || `Cuenta ${c.ml_user_id}`,
+    limite_cupo: c.limite_cupo || LIMITE_DEFAULT,
+    reprogramaciones_usadas: c.reprogramaciones_usadas || 0
+  }));
+
   if (!cuentaRaw || !cuentaRaw.access_token) {
     return {
       envios: [],
       fuente: 'sin_cuenta_ml',
       ml_vinculada: false,
-      ml_user_id: cuentaRaw ? cuentaRaw.ml_user_id : null
+      ml_user_id: null,
+      nickname: null,
+      cuenta: null,
+      cuentas: cuentasPublicas
     };
   }
 
@@ -299,22 +364,10 @@ async function obtenerEnviosReales() {
     envios: combinados,
     fuente: 'mercado_libre_real',
     ml_vinculada: true,
-    ml_user_id: cuenta.ml_user_id
-  };
-}
-
-function calcularCupo(envios) {
-  const lista = Array.isArray(envios) ? envios : [];
-  const reprogramados = lista.filter((e) => e.estado === 'rescheduled').length;
-  const limite = LIMITE_REPROGRAMACIONES;
-  const restantes = Math.max(0, limite - reprogramados);
-  const limiteAlcanzado = reprogramados >= limite;
-
-  return {
-    reprogramados,
-    limite,
-    restantes,
-    limite_alcanzado: limiteAlcanzado
+    ml_user_id: cuenta.ml_user_id,
+    nickname: cuenta.nickname || `Cuenta ${cuenta.ml_user_id}`,
+    cuenta,
+    cuentas: cuentasPublicas
   };
 }
 
@@ -332,17 +385,39 @@ async function verificarConexionSupabase() {
   }
 }
 
-app.get('/api/estado', async (_req, res) => {
+app.get('/api/cuentas', async (_req, res) => {
+  try {
+    const cuentas = await listarCuentasML();
+    res.json({
+      ok: true,
+      cuentas: cuentas.map((c) => ({
+        id: c.id,
+        ml_user_id: c.ml_user_id,
+        nickname: c.nickname || `Cuenta ${c.ml_user_id}`,
+        limite_cupo: c.limite_cupo || LIMITE_DEFAULT,
+        reprogramaciones_usadas: c.reprogramaciones_usadas || 0
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message, cuentas: [] });
+  }
+});
+
+app.get('/api/estado', async (req, res) => {
+  const mlUserId = req.query.ml_user_id;
   const [db, realData] = await Promise.all([
     verificarConexionSupabase(),
-    obtenerEnviosReales().catch(() => ({
+    obtenerEnviosReales(mlUserId).catch(() => ({
       envios: [],
       ml_vinculada: false,
-      ml_user_id: null
+      ml_user_id: null,
+      nickname: null,
+      cuenta: null,
+      cuentas: []
     }))
   ]);
 
-  const cupo = calcularCupo(realData.envios);
+  const cupo = calcularCupoCuenta(realData.cuenta, realData.envios);
 
   res.json({
     ok: true,
@@ -351,6 +426,8 @@ app.get('/api/estado', async (_req, res) => {
     base_datos_detalle: db.detalle,
     mercado_libre: realData.ml_vinculada ? 'vinculada' : 'pendiente',
     ml_user_id: realData.ml_user_id,
+    nickname: realData.nickname,
+    cuentas: realData.cuentas,
     cupo
   });
 });
@@ -418,22 +495,31 @@ app.get('/api/ml/callback', async (req, res) => {
     if (!tokenResp.ok || !tokenData.access_token) {
       const detalleExtra = [
         tokenData.message || tokenData.error || `HTTP ${tokenResp.status}`,
-        tokenData.cause ? `Cause: ${JSON.stringify(tokenData.cause)}` : '',
-        `client_id=${ML_CLIENT_ID} (len=${ML_CLIENT_ID.length})`,
-        `secret_len=${ML_CLIENT_SECRET.length}`,
-        `redirect_uri=${ML_REDIRECT_URI}`
+        tokenData.cause ? `Cause: ${JSON.stringify(tokenData.cause)}` : ''
       ]
         .filter(Boolean)
         .join(' | ');
-
       throw new Error(detalleExtra);
     }
+
+    const userIdStr = tokenData.user_id
+      ? String(tokenData.user_id)
+      : 'proveedor_principal';
+    const perfil = await obtenerPerfilML(tokenData.access_token);
+    const nickname =
+      (perfil && (perfil.nickname || perfil.first_name)) || `Cuenta ${userIdStr}`;
 
     const expiresAt = tokenData.expires_in
       ? new Date(Date.now() + Number(tokenData.expires_in) * 1000).toISOString()
       : null;
 
     if (TIENE_SUPABASE) {
+      const existentes = await supabaseFetch(
+        `ml_cuentas?id=eq.${encodeURIComponent(userIdStr)}&select=id,limite_cupo,reprogramaciones_usadas&limit=1`,
+        { method: 'GET' }
+      ).catch(() => []);
+      const previa = Array.isArray(existentes) && existentes[0] ? existentes[0] : null;
+
       await supabaseFetch('ml_cuentas?on_conflict=id', {
         method: 'POST',
         headers: {
@@ -441,18 +527,21 @@ app.get('/api/ml/callback', async (req, res) => {
         },
         body: JSON.stringify([
           {
-            id: 'proveedor_principal',
-            ml_user_id: tokenData.user_id ? String(tokenData.user_id) : null,
+            id: userIdStr,
+            ml_user_id: userIdStr,
+            nickname,
             access_token: tokenData.access_token,
             refresh_token: tokenData.refresh_token || null,
             expires_at: expiresAt,
+            limite_cupo: previa ? previa.limite_cupo : LIMITE_DEFAULT,
+            reprogramaciones_usadas: previa ? previa.reprogramaciones_usadas : 0,
             actualizado_en: new Date().toISOString()
           }
         ])
       });
     }
 
-    return res.redirect('/?ml=conectado');
+    return res.redirect(`/?ml=conectado&cuenta=${encodeURIComponent(userIdStr)}`);
   } catch (err) {
     return res.status(500).send(
       `<h3>No se pudo completar la vinculación con Mercado Libre</h3><p>${err.message}</p>`
@@ -465,14 +554,18 @@ app.post('/api/ml/webhooks', (req, res) => {
   return res.status(200).json({ ok: true });
 });
 
-app.get('/api/envios', async (_req, res) => {
+app.get('/api/envios', async (req, res) => {
+  const mlUserId = req.query.ml_user_id;
   try {
-    const resultado = await obtenerEnviosReales();
-    const cupo = calcularCupo(resultado.envios);
+    const resultado = await obtenerEnviosReales(mlUserId);
+    const cupo = calcularCupoCuenta(resultado.cuenta, resultado.envios);
     res.json({
       ok: true,
       fuente: resultado.fuente,
       ml_vinculada: resultado.ml_vinculada,
+      ml_user_id: resultado.ml_user_id,
+      nickname: resultado.nickname,
+      cuentas: resultado.cuentas,
       envios: resultado.envios,
       cupo
     });
@@ -481,7 +574,7 @@ app.get('/api/envios', async (_req, res) => {
       ok: false,
       error: `No se pudieron cargar los envíos reales de Mercado Libre: ${err.message}`,
       envios: [],
-      cupo: calcularCupo([])
+      cupo: calcularCupoCuenta(null, [])
     });
   }
 });
@@ -489,6 +582,9 @@ app.get('/api/envios', async (_req, res) => {
 async function manejarReprogramacion(req, res) {
   const shipmentId = String(
     req.params.shipment_id || req.body.shipment_id || ''
+  ).trim();
+  const mlUserId = String(
+    req.body.ml_user_id || req.query.ml_user_id || ''
   ).trim();
   const fechaReprogramada = String(req.body.fecha_reprogramada || '').trim();
   const franjaHoraria = String(
@@ -506,25 +602,26 @@ async function manejarReprogramacion(req, res) {
   }
 
   try {
-    const actuales = await obtenerEnviosReales();
+    const actuales = await obtenerEnviosReales(mlUserId);
     const envioObjetivo = actuales.envios.find(
       (e) => String(e.shipment_id) === shipmentId
     );
 
     if (!envioObjetivo) {
-      return res
-        .status(404)
-        .json({ ok: false, error: 'Envío no encontrado en la cuenta de Mercado Libre.' });
+      return res.status(404).json({
+        ok: false,
+        error: 'Envío no encontrado en la cuenta de Mercado Libre seleccionada.'
+      });
     }
 
-    const cupoActual = calcularCupo(actuales.envios);
+    const cupoActual = calcularCupoCuenta(actuales.cuenta, actuales.envios);
     const yaEstabaReprogramado = envioObjetivo.estado === 'rescheduled';
 
     if (!yaEstabaReprogramado && cupoActual.limite_alcanzado) {
       return res.status(403).json({
         ok: false,
         codigo: 'LIMITE_ALCANZADO',
-        error: `Límite alcanzado: ya reprogramaste ${cupoActual.reprogramados} de ${cupoActual.limite} envíos incluidos en tu plan.`,
+        error: `Límite alcanzado: esta cuenta ya reprogramó ${cupoActual.reprogramados} de ${cupoActual.limite} envíos contratados.`,
         cupo: cupoActual
       });
     }
@@ -547,12 +644,27 @@ async function manejarReprogramacion(req, res) {
         },
         body: JSON.stringify([envioActualizado])
       });
+
+      if (!yaEstabaReprogramado && actuales.cuenta) {
+        const nuevoUsado = cupoActual.reprogramados + 1;
+        await supabaseFetch(
+          `ml_cuentas?id=eq.${encodeURIComponent(actuales.cuenta.id)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              reprogramaciones_usadas: nuevoUsado,
+              actualizado_en: ahoraIso
+            })
+          }
+        );
+        actuales.cuenta.reprogramaciones_usadas = nuevoUsado;
+      }
     }
 
     const listaActualizada = actuales.envios.map((e) =>
       String(e.shipment_id) === shipmentId ? envioActualizado : e
     );
-    const cupoNuevo = calcularCupo(listaActualizada);
+    const cupoNuevo = calcularCupoCuenta(actuales.cuenta, listaActualizada);
 
     return res.json({
       ok: true,
@@ -572,17 +684,19 @@ async function manejarReprogramacion(req, res) {
 app.post('/api/reprogramar', manejarReprogramacion);
 app.post('/api/envios/:shipment_id/reprogramar', manejarReprogramacion);
 
-app.post('/api/restaurar', async (_req, res) => {
+app.post('/api/restaurar', async (req, res) => {
+  const mlUserId = req.body?.ml_user_id || req.query.ml_user_id;
   try {
-    const resultado = await obtenerEnviosReales();
+    const resultado = await obtenerEnviosReales(mlUserId);
     return res.json({
       ok: true,
       fuente: resultado.fuente,
       mensaje: resultado.ml_vinculada
-        ? 'Sincronizado con los envíos reales de la cuenta de Mercado Libre.'
-        : 'No hay cuenta de Mercado Libre vinculada ni envíos ficticios cargados.',
+        ? `Sincronizado con ${resultado.nickname}.`
+        : 'No hay cuentas de Mercado Libre vinculadas.',
       envios: resultado.envios,
-      cupo: calcularCupo(resultado.envios)
+      cuentas: resultado.cuentas,
+      cupo: calcularCupoCuenta(resultado.cuenta, resultado.envios)
     });
   } catch (err) {
     return res.status(500).json({
@@ -598,8 +712,6 @@ app.use((_req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `Servidor Flex Reprogramador activo en puerto ${PORT} | Límite: ${LIMITE_REPROGRAMACIONES} | Supabase: ${
-      TIENE_SUPABASE ? 'CONFIGURADO' : 'NO CONFIGURADO'
-    }`
+    `Servidor Flex Reprogramador Multi-Cuenta activo en puerto ${PORT} | Cupo base: ${LIMITE_DEFAULT}`
   );
 });
