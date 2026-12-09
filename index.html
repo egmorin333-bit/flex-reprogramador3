@@ -124,6 +124,28 @@
       color: var(--success-text);
     }
 
+    .account-bar {
+      margin-top: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .account-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 0.92rem;
+    }
+
     .btn-ml {
       display: inline-flex;
       align-items: center;
@@ -131,7 +153,7 @@
       background: var(--ml-btn);
       color: #ffffff;
       text-decoration: none;
-      padding: 7px 14px;
+      padding: 8px 14px;
       border-radius: 9px;
       font-size: 0.85rem;
       font-weight: 700;
@@ -453,15 +475,22 @@
 
     <section class="status-strip">
       <span id="texto-estado-integracion">Verificando estado de integración...</span>
-      <div class="status-actions">
-        <div class="status-pills">
-          <span id="pillMl" class="pill">ML: Pendiente</span>
-          <span id="estado-db" class="pill">Base de datos: Pendiente</span>
-        </div>
-        <a id="btnConectarMl" class="btn-ml" href="/api/ml/auth">
-          🔗 Conectar Mercado Libre
-        </a>
+      <div class="status-pills">
+        <span id="pillMl" class="pill">ML: Pendiente</span>
+        <span id="estado-db" class="pill">Base de datos: Pendiente</span>
       </div>
+    </section>
+
+    <section class="account-bar">
+      <div class="account-left">
+        <label for="selectorCuenta">🏢 Cuenta activa:</label>
+        <select id="selectorCuenta">
+          <option value="">Sin cuentas vinculadas</option>
+        </select>
+      </div>
+      <a id="btnConectarMl" class="btn-ml" href="/api/ml/auth">
+        ➕ Vincular cuenta Mercado Libre
+      </a>
     </section>
 
     <section id="quotaBanner" class="quota-banner">
@@ -473,7 +502,7 @@
         <div id="quotaBarra" class="progress-fill"></div>
       </div>
       <div id="quotaSub" class="quota-sub">
-        El sistema bloqueará nuevas reprogramaciones automáticamente al alcanzar el límite contratado.
+        El sistema bloqueará nuevas reprogramaciones automáticamente al alcanzar el límite contratado por esta cuenta.
       </div>
     </section>
 
@@ -521,6 +550,7 @@
     let filtroActual = 'todos';
     let todosLosEnvios = [];
     let mlVinculadaEstado = false;
+    let cuentaSeleccionadaId = '';
     let cupoActual = {
       reprogramados: 0,
       limite: 30,
@@ -531,6 +561,7 @@
     const alertaEl = document.getElementById('alerta');
     const listaEl = document.getElementById('listaEnvios');
     const buscadorEl = document.getElementById('buscador');
+    const selectorCuentaEl = document.getElementById('selectorCuenta');
 
     function mostrarAlerta(mensaje, tipo = 'success') {
       alertaEl.textContent = mensaje;
@@ -546,6 +577,29 @@
       if (estado === 'not_delivered') return '⚠️ No entregado (Reprogramar)';
       if (estado === 'rescheduled') return '✅ Reprogramado';
       return '🚚 Listo para enviar';
+    }
+
+    function renderSelectorCuentas(cuentas, activaId) {
+      const lista = Array.isArray(cuentas) ? cuentas : [];
+      if (!lista.length) {
+        selectorCuentaEl.innerHTML = '<option value="">Sin cuentas vinculadas</option>';
+        cuentaSeleccionadaId = '';
+        return;
+      }
+
+      selectorCuentaEl.innerHTML = lista
+        .map(
+          (c) =>
+            `<option value="${c.ml_user_id}">${c.nickname} (ID: ${c.ml_user_id})</option>`
+        )
+        .join('');
+
+      const elegida =
+        (activaId && lista.some((c) => String(c.ml_user_id) === String(activaId)) && String(activaId)) ||
+        String(lista[0].ml_user_id);
+
+      cuentaSeleccionadaId = elegida;
+      selectorCuentaEl.value = elegida;
     }
 
     function actualizarCupoUI(cupo) {
@@ -593,15 +647,21 @@
       const pillMl = document.getElementById('pillMl');
       const badgeDb = document.getElementById('estado-db');
       const textoEstado = document.getElementById('texto-estado-integracion');
-      const btnConectarMl = document.getElementById('btnConectarMl');
 
       try {
-        const resp = await fetch('/api/estado');
+        const query = cuentaSeleccionadaId
+          ? `?ml_user_id=${encodeURIComponent(cuentaSeleccionadaId)}`
+          : '';
+        const resp = await fetch(`/api/estado${query}`);
         const data = await resp.json();
 
         const mlVinculada = data.mercado_libre === 'vinculada';
         mlVinculadaEstado = mlVinculada;
         const dbConectada = data.base_datos === 'conectada';
+
+        if (Array.isArray(data.cuentas)) {
+          renderSelectorCuentas(data.cuentas, data.ml_user_id || cuentaSeleccionadaId);
+        }
 
         if (mlVinculada) {
           modoBadge.textContent = 'Conectado a ML + DB';
@@ -613,15 +673,9 @@
 
         if (pillMl) {
           pillMl.textContent = mlVinculada
-            ? `ML: Vinculada${data.ml_user_id ? ` (${data.ml_user_id})` : ''}`
+            ? `ML: ${data.nickname || data.ml_user_id}`
             : 'ML: Pendiente';
           pillMl.className = mlVinculada ? 'pill ok' : 'pill';
-        }
-
-        if (btnConectarMl) {
-          btnConectarMl.textContent = mlVinculada
-            ? '🔄 Reconectar Mercado Libre'
-            : '🔗 Conectar Mercado Libre';
         }
 
         if (badgeDb) {
@@ -633,8 +687,8 @@
 
         if (textoEstado) {
           textoEstado.textContent = mlVinculada
-            ? 'Consultando envíos reales desde Mercado Libre.'
-            : 'Vinculá una cuenta de Mercado Libre para ver sus envíos reales.';
+            ? `Consultando envíos reales de ${data.nickname || data.ml_user_id}.`
+            : 'Vinculá una o más cuentas de Mercado Libre para operar.';
         }
 
         if (data.cupo) {
@@ -650,8 +704,8 @@
     function renderEnvios(envios) {
       if (!envios.length) {
         listaEl.innerHTML = mlVinculadaEstado
-          ? '<div class="empty">No hay envíos disponibles para reprogramar en la cuenta vinculada en este momento.</div>'
-          : '<div class="empty">No hay envíos cargados. Conectá una cuenta de Mercado Libre para leer los envíos reales.</div>';
+          ? '<div class="empty">No hay envíos disponibles para reprogramar en la cuenta seleccionada en este momento.</div>'
+          : '<div class="empty">No hay envíos cargados. Tocá "Vincular cuenta Mercado Libre" para conectar una cuenta.</div>';
         return;
       }
 
@@ -729,11 +783,17 @@
 
     async function cargarEnvios() {
       try {
-        const res = await fetch('/api/envios');
+        const query = cuentaSeleccionadaId
+          ? `?ml_user_id=${encodeURIComponent(cuentaSeleccionadaId)}`
+          : '';
+        const res = await fetch(`/api/envios${query}`);
         const data = await res.json();
 
         if (typeof data.ml_vinculada === 'boolean') {
           mlVinculadaEstado = data.ml_vinculada;
+        }
+        if (Array.isArray(data.cuentas)) {
+          renderSelectorCuentas(data.cuentas, data.ml_user_id || cuentaSeleccionadaId);
         }
         todosLosEnvios = Array.isArray(data.envios) ? data.envios : [];
         if (data.cupo) {
@@ -768,6 +828,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            ml_user_id: cuentaSeleccionadaId,
             fecha_reprogramada: fechaReprogramada,
             franja_horaria: franjaHoraria
           })
@@ -795,6 +856,13 @@
       }
     }
 
+    selectorCuentaEl.addEventListener('change', async () => {
+      cuentaSeleccionadaId = selectorCuentaEl.value;
+      ocultarAlerta();
+      await cargarEstadoIntegracion();
+      await cargarEnvios();
+    });
+
     document.querySelectorAll('.filter-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.filter-btn').forEach((b) => b.classList.remove('active'));
@@ -810,7 +878,11 @@
 
     document.getElementById('btnReset').addEventListener('click', async () => {
       ocultarAlerta();
-      const resp = await fetch('/api/restaurar', { method: 'POST' });
+      const resp = await fetch('/api/restaurar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ml_user_id: cuentaSeleccionadaId })
+      });
       const data = await resp.json();
       if (data.cupo) {
         actualizarCupoUI(data.cupo);
@@ -820,6 +892,9 @@
     });
 
     const paramsUrl = new URLSearchParams(window.location.search);
+    if (paramsUrl.get('cuenta')) {
+      cuentaSeleccionadaId = paramsUrl.get('cuenta');
+    }
     if (paramsUrl.get('ml') === 'conectado') {
       mostrarAlerta('¡Cuenta de Mercado Libre vinculada correctamente!', 'success');
       window.history.replaceState({}, document.title, '/');
